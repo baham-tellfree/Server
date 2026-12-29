@@ -1,0 +1,1 @@
+{"dependencies":{"web-push":"^3.6.7","ws":"^8.18.0"},"description":"Relay/signaling server + PWA host for Baham Tell Free","engines":{"node":">=18"},"main":"server.js","name":"baham-tell-free-server","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}

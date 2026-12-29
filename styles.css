@@ -1,0 +1,12 @@
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,system-ui,sans-serif;background:#0b1220;color:#eef2f8;padding:16px;padding-bottom:env(safe-area-inset-bottom)}
+header{display:flex;justify-content:space-between;align-items:center}h1{font-size:22px}h1 span{color:#19d3a2}h2{font-size:16px;margin:0 0 10px}
+.status{font-size:13px;padding:6px 12px;border-radius:999px;background:#3a1620;color:#ff8fa3}.status.online{background:#0d3325;color:#19d3a2}
+.card{background:#131d31;border:1px solid #223254;border-radius:16px;padding:16px;margin:14px 0}
+label{display:block;font-size:14px;margin-bottom:10px}input{width:100%;padding:12px;border-radius:10px;border:1px solid #2b3d63;background:#0b1220;color:#fff;font-size:16px;margin-top:6px}
+button{padding:12px 18px;border:0;border-radius:12px;background:#223254;color:#fff;font-size:16px;margin:6px 0;cursor:pointer}
+button.primary{background:#176bff}.row{display:flex;gap:10px;align-items:center}.row input{flex:1;margin:0}
+.hidden{display:none!important}.hint{font-size:13px;color:#9fb0cc;line-height:1.7}
+#callState{font-size:18px;text-align:center}#callNumber{font-size:30px;text-align:center;margin:10px 0;font-weight:700}
+#callCard .row{justify-content:center}.answer{background:#12a150;font-size:19px;padding:14px 34px}.reject{background:#c62f45;font-size:19px;padding:14px 34px}
+.sms{border-bottom:1px solid #223254;padding:10px 0}.sms b{color:#19d3a2}.sms small{color:#9fb0cc;display:block}
+.ringing{animation:pulse 1s infinite}@keyframes pulse{50%{border-color:#19d3a2}}
