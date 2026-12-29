@@ -36,7 +36,7 @@ function dlog(msg) {
   el.textContent += `${t} ${msg}\n`;
   el.scrollTop = el.scrollHeight;
 }
-dlog('pwa v1.3 loaded (echo fix + direct audio)');
+dlog('pwa v1.7 loaded (direct probe + speaker fallback + hangup retry)');
 
 // ---------- ringtone (WebAudio, no file needed) ----------
 function startRinging() {
@@ -91,6 +91,7 @@ function connect() {
     // used to be silently dropped, leaving the call stuck on dialing).
     const q = sendQueue; sendQueue = [];
     for (const m of q) { dlog('flush queued ' + m.type); mine.send(JSON.stringify(m)); }
+    mine.send(JSON.stringify({ type: 'status_request' }));
     startHeartbeat();
   };
   ws.onclose = (ev) => {
@@ -146,6 +147,10 @@ function showCall(stateText, number, mode) {
   $('hangupBtn').classList.toggle('hidden', mode !== 'active');
 }
 function hideCall() {
+  fallbackToSpeaker._used = false;
+  directMode = false;
+  directLiveLocal = false;
+  clearTimeout(pendingHangupTimer);
   stopRinging();
   $('callCard').classList.add('hidden');
   callActive = false;
@@ -157,16 +162,30 @@ function hideCall() {
 
 // ---------- direct audio (PCM over WS, shell daemon on Android) ----------
 let directAvailable = false;
+let directMode = false;       // currently using direct PCM audio
+let directLiveLocal = false;  // non-silent PCM actually received
+let directFallbackTimer = null;
 let pcmCtx = null, pcmNextTime = 0, pcmMicNode = null, pcmStream = null;
 function playPcm(buf) {
   const bytes = new Uint8Array(buf);
   if (bytes[0] !== 1) return;
   pcmCtx = pcmCtx || new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
   if (pcmCtx.state === 'suspended') pcmCtx.resume();
-  const pcm = new Int16Array(buf, 2, Math.floor((buf.byteLength - 2) / 2));
+  // 1-byte header; copy to an aligned buffer (old code read at offset 2,
+  // misaligning every sample).
+  const pcm = new Int16Array(buf.slice(1));
   const audioBuf = pcmCtx.createBuffer(1, pcm.length, 16000);
   const ch = audioBuf.getChannelData(0);
-  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+  let peak = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    ch[i] = pcm[i] / 32768;
+    const a = Math.abs(pcm[i]); if (a > peak) peak = a;
+  }
+  if (peak >= 300 && !directLiveLocal) {
+    directLiveLocal = true;
+    clearTimeout(directFallbackTimer);
+    dlog('direct PCM LIVE peak=' + peak);
+  }
   const src = pcmCtx.createBufferSource();
   src.buffer = audioBuf;
   src.connect(pcmCtx.destination);
@@ -176,7 +195,9 @@ function playPcm(buf) {
   pcmNextTime += audioBuf.duration;
 }
 async function startDirectAudio() {
-  dlog('direct audio mode (no speaker bridge)');
+  directMode = true;
+  directLiveLocal = false;
+  dlog('direct audio mode (probing; speaker fallback armed)');
   send({ type: 'direct_audio', active: true });
   pcmCtx = pcmCtx || new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
   await pcmCtx.resume();
@@ -188,12 +209,12 @@ async function startDirectAudio() {
   pcmMicNode.onaudioprocess = (e) => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
     const input = e.inputBuffer.getChannelData(0);
-    const frame = new ArrayBuffer(2 + input.length * 2);
+    const frame = new ArrayBuffer(1 + input.length * 2);
     const dv = new DataView(frame);
-    dv.setUint8(0, 2); dv.setUint8(1, 0);
+    dv.setUint8(0, 2);
     for (let i = 0; i < input.length; i++) {
       const v = Math.max(-1, Math.min(1, input[i]));
-      dv.setInt16(2 + i * 2, v * 32767, true);
+      dv.setInt16(1 + i * 2, v * 32767, true);
     }
     ws.send(frame);
   };
@@ -201,7 +222,27 @@ async function startDirectAudio() {
   pcmMicNode.connect(pcmCtx.destination);
   dlog('direct mic streaming');
 }
+function armDirectFallback() {
+  clearTimeout(directFallbackTimer);
+  if (!directMode || directLiveLocal) return;
+  // Daemon probes 5 configs x1.6s; give it ~9s from call-active, then
+  // fall back to the speaker bridge instead of sitting silent.
+  directFallbackTimer = setTimeout(() => {
+    if (directMode && !directLiveLocal && callActive) {
+      dlog('direct silent — falling back to speaker bridge');
+      fallbackToSpeaker();
+    }
+  }, 9000);
+}
+function fallbackToSpeaker() {
+  fallbackToSpeaker._used = true;
+  directMode = false;
+  stopDirectAudio();
+  audioStarted = false;
+  startAudio().catch((e) => { audioStarted = false; dlog('fallback audio failed: ' + e.message); });
+}
 function stopDirectAudio() {
+  clearTimeout(directFallbackTimer);
   send({ type: 'direct_audio', active: false });
   if (pcmMicNode) { pcmMicNode.disconnect(); pcmMicNode = null; }
   if (pcmStream) { pcmStream.getTracks().forEach((t) => t.stop()); pcmStream = null; }
@@ -210,7 +251,7 @@ function stopDirectAudio() {
 
 // ---------- WebRTC audio (web offers, Android answers) ----------
 async function startAudio() {
-  if (directAvailable) {
+  if (directAvailable && !fallbackToSpeaker._used) {
     if (audioStarted) return;
     audioStarted = true;
     await startDirectAudio();
@@ -296,7 +337,7 @@ function startEchoDucking(stream) {
       for (const v of data) { const d = (v - 128) / 128; sum += d * d; }
       const rms = Math.sqrt(sum / data.length);
       const el = $('remoteAudio');
-      if (rms > 0.06) { el.volume = 0.3; quietSince = 0; }
+      if (rms > 0.12) { el.volume = 0.5; quietSince = 0; }
       else if (el.volume < 1) {
         if (!quietSince) quietSince = Date.now();
         else if (Date.now() - quietSince > 350) el.volume = 1;
@@ -333,9 +374,12 @@ async function handle(msg) {
       dlog('call_state: ' + msg.state);
       if (msg.state === 'active') {
         stopRinging(); callActive = true;
+        clearTimeout(pendingHangupTimer);
+        armDirectFallback();
         showCall('المكالمة شغالة', msg.number || $('callNumber').textContent, 'active');
         startAudio().catch((e) => { audioStarted = false; alert('مش قادر أوصل للميكروفون: ' + e.message); });
       } else if (msg.state === 'ended' || msg.state === 'idle') {
+        dlog('call ended confirmed');
         hideCall();
       } else if (msg.state === 'dialing') {
         // Never let a late 'dialing' overwrite an already-active call.
@@ -365,7 +409,12 @@ async function handle(msg) {
       break;
     case 'direct_audio':
       directAvailable = !!msg.available;
-      dlog('direct_audio available=' + directAvailable);
+      dlog('direct_audio available=' + directAvailable + ' live=' + !!msg.live + ' silent=' + !!msg.silent);
+      if (msg.silent && directMode && callActive) {
+        dlog('daemon reports ALL SILENT — speaker fallback now');
+        fallbackToSpeaker();
+      }
+      if (msg.live) { directLiveLocal = true; clearTimeout(directFallbackTimer); }
       break;
     case 'error':
       alert(msg.message || 'حصل خطأ في الأندرويد');
@@ -393,8 +442,29 @@ $('answerBtn').onclick = () => {
   startAudio().catch((e) => { audioStarted = false; alert('مش قادر أوصل للميكروفون: ' + e.message); });
   send({ type: 'answer' });
 };
-$('rejectBtn').onclick = () => { stopRinging(); send({ type: 'reject' }); hideCall(); };
-$('hangupBtn').onclick = () => { send({ type: 'hangup' }); hideCall(); };
+let pendingHangupTimer = null;
+function endCallFromPwa(kind) {
+  stopRinging();
+  dlog(kind + ' tapped — sending (with retries until Android confirms ended)');
+  send({ type: kind });
+  showCall('بينهي المكالمة…', $('callNumber').textContent, 'active');
+  let tries = 0;
+  clearTimeout(pendingHangupTimer);
+  const retry = () => {
+    tries++;
+    if (tries <= 3) {
+      dlog('no ended confirmation — resending ' + kind + ' (' + tries + ')');
+      send({ type: kind });
+      pendingHangupTimer = setTimeout(retry, 2500);
+    } else {
+      dlog('giving up waiting for ended confirmation');
+      hideCall();
+    }
+  };
+  pendingHangupTimer = setTimeout(retry, 2500);
+}
+$('rejectBtn').onclick = () => endCallFromPwa('reject');
+$('hangupBtn').onclick = () => endCallFromPwa('hangup');
 $('dialBtn').onclick = () => {
   const n = $('dialNumber').value.trim();
   if (!n) return;
