@@ -70,9 +70,9 @@ async function pushToRoom(room, payload) {
 }
 
 // ---------- rooms ----------
-const rooms = new Map(); // room -> { android:Set<ws>, web:Set<ws> }
+const rooms = new Map(); // room -> { android:Set<ws>, web:Set<ws>, lastCall:object|null }
 function roomOf(code) {
-  if (!rooms.has(code)) rooms.set(code, { android: new Set(), web: new Set() });
+  if (!rooms.has(code)) rooms.set(code, { android: new Set(), web: new Set(), lastCall: null });
   return rooms.get(code);
 }
 function presence(room) {
@@ -135,7 +135,9 @@ const server = http.createServer(async (req, res) => {
     if (err) { res.writeHead(404); return res.end('not found'); }
     res.writeHead(200, {
       'Content-Type': MIME[path.extname(full)] || 'application/octet-stream',
-      'Cache-Control': file === '/sw.js' ? 'no-cache' : 'public, max-age=300'
+      // app.js/index.html must never be stale after an update upload.
+      'Cache-Control': (file === '/sw.js' || file === '/app.js' || file === '/index.html')
+        ? 'no-cache' : 'public, max-age=300'
     });
     res.end(data);
   });
@@ -158,10 +160,20 @@ wss.on('connection', (ws, req) => {
   ws.on('pong', () => { ws.isAlive = true; });
   console.log(`[ws] ${role} joined room ${room.slice(0, 3)}… (${r.android.size} android, ${r.web.size} web)`);
   broadcastPresence(room);
+  // Replay the current call state to a (re)connecting iPhone so a socket
+  // drop mid-call doesn't leave it stuck on "dialing" forever.
+  if (role === 'web' && r.lastCall) ws.send(JSON.stringify(r.lastCall));
 
   ws.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch (_) { return; }
+    if (msg.type === 'ping') { // app-level heartbeat, reply to sender only
+      if (ws.readyState === ws.OPEN) ws.send('{"type":"pong"}');
+      return;
+    }
+    if (role === 'android' && (msg.type === 'call_state' || msg.type === 'incoming_call')) {
+      r.lastCall = (msg.state === 'ended' || msg.state === 'idle') ? null : msg;
+    }
     const other = role === 'android' ? 'web' : 'android';
     const text = JSON.stringify(msg);
     for (const peer of r[other]) if (peer.readyState === peer.OPEN) peer.send(text);

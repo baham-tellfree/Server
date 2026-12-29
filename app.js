@@ -14,8 +14,29 @@ let localStream = null;
 let callActive = false;
 let ringTimer = null;
 let audioCtx = null;
+let pendingIce = [];
+let audioStarted = false;
+let sendQueue = [];       // messages held while WS is down, flushed on reconnect
+let lastPong = 0;
+let heartbeatTimer = null;
+let offerTimer = null;
+let reconnectMs = 2000;
 
 $('room').value = room;
+
+// ---------- diagnostics log (injected, no index.html change needed) ----------
+const logBox = document.createElement('section');
+logBox.className = 'card';
+logBox.innerHTML = '<h2>سجل التشخيص</h2><div id="dbgLog" dir="ltr" style="font-size:11px;line-height:1.5;max-height:180px;overflow:auto;text-align:left;white-space:pre-wrap;word-break:break-all"></div>';
+document.body.appendChild(logBox);
+function dlog(msg) {
+  const el = $('dbgLog');
+  if (!el) return;
+  const t = new Date().toTimeString().slice(0, 8);
+  el.textContent += `${t} ${msg}\n`;
+  el.scrollTop = el.scrollHeight;
+}
+dlog('pwa v1.2 loaded');
 
 // ---------- ringtone (WebAudio, no file needed) ----------
 function startRinging() {
@@ -50,15 +71,65 @@ function connect() {
   room = $('room').value.trim();
   if (room.length < 6) { alert('كود الربط لازم يكون 6 حروف على الأقل — اختار كود طويل وصعب التخمين'); return; }
   localStorage.setItem('btf-room', room);
-  if (ws) { ws.onclose = null; ws.close(); }
+  if (ws && ws.readyState === WebSocket.OPEN && connect._room === room) {
+    // Already connected to this room: don't tear down a live socket
+    // (pageshow + visibilitychange + retry timer used to race here).
+    return;
+  }
+  connect._room = room;
+  if (ws) { ws.onclose = null; try { ws.close(); } catch (_) {} }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${proto}//${location.host}/ws?role=web&room=${encodeURIComponent(room)}`);
-  ws.onopen = () => setStatus('متصل بالسيرفر…', true);
-  ws.onclose = () => { if (document.hidden) return; setStatus('غير متصل — إعادة محاولة', false); setTimeout(() => { if (room && !document.hidden) connect(); }, 4000); };
-  ws.onmessage = (ev) => { try { handle(JSON.parse(ev.data)); } catch (_) {} };
+  const mine = ws;
+  ws.onopen = () => {
+    if (ws !== mine) return;
+    reconnectMs = 2000;
+    lastPong = Date.now();
+    dlog('ws open');
+    setStatus('متصل بالسيرفر…', true);
+    // Flush anything queued while disconnected (offer/ICE/dial/answer
+    // used to be silently dropped, leaving the call stuck on dialing).
+    const q = sendQueue; sendQueue = [];
+    for (const m of q) { dlog('flush queued ' + m.type); mine.send(JSON.stringify(m)); }
+    startHeartbeat();
+  };
+  ws.onclose = (ev) => {
+    if (ws !== mine) return;
+    dlog('ws close code=' + ev.code);
+    stopHeartbeat();
+    // Never hide an in-progress call UI just because the socket dropped.
+    setStatus('غير متصل — إعادة محاولة', false);
+    const delay = reconnectMs;
+    reconnectMs = Math.min(reconnectMs * 2, 15000);
+    setTimeout(() => { if (room && !document.hidden) connect(); }, delay);
+  };
+  ws.onerror = () => dlog('ws error');
+  ws.onmessage = (ev) => { try { handle(JSON.parse(ev.data)); } catch (e) { dlog('bad msg ' + e.message); } };
 }
 
-function send(obj) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); }
+function startHeartbeat() {
+  stopHeartbeat();
+  heartbeatTimer = setInterval(() => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (Date.now() - lastPong > 45000) {
+      dlog('ws stale (no pong) — reconnecting');
+      try { ws.close(); } catch (_) {}
+      return;
+    }
+    ws.send(JSON.stringify({ type: 'ping' }));
+  }, 20000);
+}
+function stopHeartbeat() { if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; } }
+
+// Keep the free Render instance awake while the page is open
+// (it sleeps after ~15 min without HTTP traffic, killing sockets).
+setInterval(() => { fetch('/healthz').catch(() => {}); }, 4 * 60 * 1000);
+
+function send(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify(obj)); return; }
+  if (obj.type !== 'ping') { sendQueue.push(obj); dlog('queued (ws down) ' + obj.type); }
+  if (room && !document.hidden) connect();
+}
 
 // ---------- call UI ----------
 function showCall(stateText, number, mode) {
@@ -74,22 +145,61 @@ function hideCall() {
   stopRinging();
   $('callCard').classList.add('hidden');
   callActive = false;
+  audioStarted = false;
+  pendingIce = [];
   closePeer();
 }
 
 // ---------- WebRTC audio (web offers, Android answers) ----------
 async function startAudio() {
+  if (audioStarted && pc) return;
+  audioStarted = true;
   closePeer();
-  pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
-  pc.ontrack = (e) => { $('remoteAudio').srcObject = e.streams[0]; };
+  pendingIce = [];
+  pc = new RTCPeerConnection({ iceServers: [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' }
+  ] });
+  pc.ontrack = (e) => {
+    dlog('remote track received');
+    const el = $('remoteAudio');
+    el.srcObject = e.streams[0];
+    el.muted = false; el.volume = 1;
+    el.play().then(() => dlog('remote audio playing')).catch((err) => dlog('remote audio play failed: ' + err.message));
+  };
+  pc.oniceconnectionstatechange = () => {
+    if (!pc) return;
+    dlog('ice state: ' + pc.iceConnectionState);
+    if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+      callActive = true;
+      showCall('المكالمة شغالة', $('callNumber').textContent, 'active');
+    }
+    if (pc.iceConnectionState === 'failed') dlog('ICE FAILED — network/TURN problem');
+  };
+  pc.onconnectionstatechange = () => { if (pc) dlog('pc state: ' + pc.connectionState); };
   pc.onicecandidate = (e) => { if (e.candidate) send({ type: 'webrtc_ice', candidate: e.candidate.toJSON() }); };
+  dlog('requesting mic…');
   localStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  dlog('mic ok');
   for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
+  dlog('sending webrtc_offer');
   send({ type: 'webrtc_offer', sdp: pc.localDescription.sdp });
+  // If no answer comes back (offer lost in a socket drop, Android busy),
+  // resend the same offer a few times instead of sitting silent forever.
+  let tries = 0;
+  clearInterval(offerTimer);
+  offerTimer = setInterval(() => {
+    if (!pc || pc.remoteDescription || tries >= 4) { clearInterval(offerTimer); return; }
+    tries++;
+    dlog('no answer yet — resending offer (' + tries + ')');
+    send({ type: 'webrtc_offer', sdp: pc.localDescription.sdp });
+  }, 6000);
 }
 function closePeer() {
+  clearInterval(offerTimer);
   if (pc) { pc.close(); pc = null; }
   if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
 }
@@ -97,22 +207,32 @@ function closePeer() {
 // ---------- incoming events from Android ----------
 async function handle(msg) {
   switch (msg.type) {
+    case 'pong':
+      lastPong = Date.now();
+      break;
+    case 'debug':
+      dlog('android: ' + msg.msg);
+      break;
     case 'presence':
+      dlog('presence androidOnline=' + msg.androidOnline);
       setStatus(msg.androidOnline ? 'الأندرويد متصل ✓' : 'الأندرويد غير متصل', msg.androidOnline);
       break;
     case 'incoming_call':
+      dlog('incoming_call');
       showCall('مكالمة واردة…', msg.number, 'ringing');
       startRinging();
       break;
     case 'call_state':
+      dlog('call_state: ' + msg.state);
       if (msg.state === 'active') {
         stopRinging(); callActive = true;
-        showCall('المكالمة شغالة', msg.number, 'active');
-        startAudio().catch((e) => alert('مش قادر أوصل للميكروفون: ' + e.message));
+        showCall('المكالمة شغالة', msg.number || $('callNumber').textContent, 'active');
+        startAudio().catch((e) => { audioStarted = false; alert('مش قادر أوصل للميكروفون: ' + e.message); });
       } else if (msg.state === 'ended' || msg.state === 'idle') {
         hideCall();
       } else if (msg.state === 'dialing') {
-        showCall('بيتصل…', msg.number, 'active');
+        // Never let a late 'dialing' overwrite an already-active call.
+        if (!callActive) showCall('بيتصل…', msg.number, 'active');
       }
       break;
     case 'sms_received':
@@ -122,10 +242,19 @@ async function handle(msg) {
       addSms('أنت ← ' + msg.to, msg.ok ? msg.body : msg.body + '  (فشل الإرسال)', Date.now());
       break;
     case 'webrtc_answer':
-      if (pc) await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+      dlog('webrtc_answer received');
+      clearInterval(offerTimer);
+      if (pc && !pc.remoteDescription) {
+        await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+        for (const c of pendingIce) { try { await pc.addIceCandidate(c); } catch (_) {} }
+        pendingIce = [];
+      }
       break;
     case 'webrtc_ice':
-      if (pc && msg.candidate) { try { await pc.addIceCandidate(msg.candidate); } catch (_) {} }
+      if (msg.candidate) {
+        if (pc && pc.remoteDescription) { try { await pc.addIceCandidate(msg.candidate); } catch (_) {} }
+        else pendingIce.push(msg.candidate);
+      }
       break;
     case 'error':
       alert(msg.message || 'حصل خطأ في الأندرويد');
@@ -147,12 +276,24 @@ function addSms(from, body, time) {
 
 // ---------- buttons ----------
 $('connectBtn').onclick = connect;
-$('answerBtn').onclick = () => { stopRinging(); send({ type: 'answer' }); };
+$('answerBtn').onclick = () => {
+  stopRinging();
+  // Start audio inside the tap gesture so iOS allows mic + playback.
+  startAudio().catch((e) => { audioStarted = false; alert('مش قادر أوصل للميكروفون: ' + e.message); });
+  send({ type: 'answer' });
+};
 $('rejectBtn').onclick = () => { stopRinging(); send({ type: 'reject' }); hideCall(); };
 $('hangupBtn').onclick = () => { send({ type: 'hangup' }); hideCall(); };
 $('dialBtn').onclick = () => {
   const n = $('dialNumber').value.trim();
-  if (n) { send({ type: 'dial', number: n }); showCall('بيتصل…', n, 'active'); }
+  if (!n) return;
+  callActive = false;
+  dlog('dial tapped');
+  showCall('بيتصل…', n, 'active');
+  // Start WebRTC inside the tap gesture (iOS mic/playback permission),
+  // don't wait for the Android 'active' event which can race 'dialing'.
+  startAudio().catch((e) => { audioStarted = false; alert('مش قادر أوصل للميكروفون: ' + e.message); });
+  send({ type: 'dial', number: n });
 };
 $('smsSendBtn').onclick = () => {
   const to = $('smsTo').value.trim(); const body = $('smsBody').value.trim();
@@ -179,6 +320,8 @@ $('pushBtn').onclick = async () => {
     const perm = await Notification.requestPermission();
     if (perm !== 'granted') { alert('الإشعارات مرفوضة — فعّلها من إعدادات الآيفون'); return; }
     const { key } = await (await fetch('/api/vapid-public-key')).json();
+    const old = await reg.pushManager.getSubscription();
+    if (old) await old.unsubscribe();
     const sub = await reg.pushManager.subscribe({
       userVisibleOnly: true,
       applicationServerKey: urlBase64ToUint8Array(key)
