@@ -36,7 +36,7 @@ function dlog(msg) {
   el.textContent += `${t} ${msg}\n`;
   el.scrollTop = el.scrollHeight;
 }
-dlog('pwa v1.2 loaded');
+dlog('pwa v1.3 loaded (echo fix + direct audio)');
 
 // ---------- ringtone (WebAudio, no file needed) ----------
 function startRinging() {
@@ -104,7 +104,11 @@ function connect() {
     setTimeout(() => { if (room && !document.hidden) connect(); }, delay);
   };
   ws.onerror = () => dlog('ws error');
-  ws.onmessage = (ev) => { try { handle(JSON.parse(ev.data)); } catch (e) { dlog('bad msg ' + e.message); } };
+  ws.binaryType = 'arraybuffer';
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof ArrayBuffer) { playPcm(ev.data); return; }
+    try { handle(JSON.parse(ev.data)); } catch (e) { dlog('bad msg ' + e.message); }
+  };
 }
 
 function startHeartbeat() {
@@ -147,11 +151,73 @@ function hideCall() {
   callActive = false;
   audioStarted = false;
   pendingIce = [];
+  stopDirectAudio();
   closePeer();
+}
+
+// ---------- direct audio (PCM over WS, shell daemon on Android) ----------
+let directAvailable = false;
+let pcmCtx = null, pcmNextTime = 0, pcmMicNode = null, pcmStream = null;
+function playPcm(buf) {
+  const bytes = new Uint8Array(buf);
+  if (bytes[0] !== 1) return;
+  pcmCtx = pcmCtx || new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  if (pcmCtx.state === 'suspended') pcmCtx.resume();
+  const pcm = new Int16Array(buf, 2, Math.floor((buf.byteLength - 2) / 2));
+  const audioBuf = pcmCtx.createBuffer(1, pcm.length, 16000);
+  const ch = audioBuf.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) ch[i] = pcm[i] / 32768;
+  const src = pcmCtx.createBufferSource();
+  src.buffer = audioBuf;
+  src.connect(pcmCtx.destination);
+  const now = pcmCtx.currentTime;
+  if (pcmNextTime < now + 0.05) pcmNextTime = now + 0.08; // small jitter buffer
+  src.start(pcmNextTime);
+  pcmNextTime += audioBuf.duration;
+}
+async function startDirectAudio() {
+  dlog('direct audio mode (no speaker bridge)');
+  send({ type: 'direct_audio', active: true });
+  pcmCtx = pcmCtx || new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+  await pcmCtx.resume();
+  pcmStream = await navigator.mediaDevices.getUserMedia({ audio: {
+    echoCancellation: { ideal: true }, noiseSuppression: { ideal: true }, autoGainControl: { ideal: true }
+  } });
+  const src = pcmCtx.createMediaStreamSource(pcmStream);
+  pcmMicNode = pcmCtx.createScriptProcessor(1024, 1, 1);
+  pcmMicNode.onaudioprocess = (e) => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    const input = e.inputBuffer.getChannelData(0);
+    const frame = new ArrayBuffer(2 + input.length * 2);
+    const dv = new DataView(frame);
+    dv.setUint8(0, 2); dv.setUint8(1, 0);
+    for (let i = 0; i < input.length; i++) {
+      const v = Math.max(-1, Math.min(1, input[i]));
+      dv.setInt16(2 + i * 2, v * 32767, true);
+    }
+    ws.send(frame);
+  };
+  src.connect(pcmMicNode);
+  pcmMicNode.connect(pcmCtx.destination);
+  dlog('direct mic streaming');
+}
+function stopDirectAudio() {
+  send({ type: 'direct_audio', active: false });
+  if (pcmMicNode) { pcmMicNode.disconnect(); pcmMicNode = null; }
+  if (pcmStream) { pcmStream.getTracks().forEach((t) => t.stop()); pcmStream = null; }
+  pcmNextTime = 0;
 }
 
 // ---------- WebRTC audio (web offers, Android answers) ----------
 async function startAudio() {
+  if (directAvailable) {
+    if (audioStarted) return;
+    audioStarted = true;
+    await startDirectAudio();
+    callActive = true;
+    showCall('المكالمة شغالة', $('callNumber').textContent, 'active');
+    return;
+  }
   if (audioStarted && pc) return;
   audioStarted = true;
   closePeer();
@@ -180,8 +246,18 @@ async function startAudio() {
   pc.onconnectionstatechange = () => { if (pc) dlog('pc state: ' + pc.connectionState); };
   pc.onicecandidate = (e) => { if (e.candidate) send({ type: 'webrtc_ice', candidate: e.candidate.toJSON() }); };
   dlog('requesting mic…');
-  localStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
-  dlog('mic ok');
+  localStream = await navigator.mediaDevices.getUserMedia({ audio: {
+    echoCancellation: { ideal: true },
+    noiseSuppression: { ideal: true },
+    autoGainControl: { ideal: true },
+    channelCount: { ideal: 1 }
+  } });
+  const micTrack = localStream.getAudioTracks()[0];
+  try {
+    await micTrack.applyConstraints({ echoCancellation: true, noiseSuppression: true, autoGainControl: true });
+  } catch (_) {}
+  dlog('mic ok settings=' + JSON.stringify(micTrack.getSettings ? micTrack.getSettings() : {}));
+  startEchoDucking(localStream);
   for (const track of localStream.getTracks()) pc.addTrack(track, localStream);
   const offer = await pc.createOffer();
   await pc.setLocalDescription(offer);
@@ -198,7 +274,38 @@ async function startAudio() {
     send({ type: 'webrtc_offer', sdp: pc.localDescription.sdp });
   }, 6000);
 }
+// Echo guard: the Android speakerphone plays Yusuf's voice and its mic
+// sends it straight back, so he hears himself delayed. While he is
+// speaking loudly, duck the incoming (echo-carrying) audio; restore it
+// shortly after he stops so the caller stays clear between sentences.
+let duckTimer = null;
+function startEchoDucking(stream) {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const src = audioCtx.createMediaStreamSource(stream);
+    const analyser = audioCtx.createAnalyser();
+    analyser.fftSize = 512;
+    src.connect(analyser);
+    const data = new Uint8Array(analyser.fftSize);
+    clearInterval(duckTimer);
+    let quietSince = 0;
+    duckTimer = setInterval(() => {
+      if (!pc) { clearInterval(duckTimer); return; }
+      analyser.getByteTimeDomainData(data);
+      let sum = 0;
+      for (const v of data) { const d = (v - 128) / 128; sum += d * d; }
+      const rms = Math.sqrt(sum / data.length);
+      const el = $('remoteAudio');
+      if (rms > 0.06) { el.volume = 0.3; quietSince = 0; }
+      else if (el.volume < 1) {
+        if (!quietSince) quietSince = Date.now();
+        else if (Date.now() - quietSince > 350) el.volume = 1;
+      }
+    }, 80);
+  } catch (e) { dlog('echo ducking unavailable: ' + e.message); }
+}
 function closePeer() {
+  clearInterval(duckTimer);
   clearInterval(offerTimer);
   if (pc) { pc.close(); pc = null; }
   if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
@@ -255,6 +362,10 @@ async function handle(msg) {
         if (pc && pc.remoteDescription) { try { await pc.addIceCandidate(msg.candidate); } catch (_) {} }
         else pendingIce.push(msg.candidate);
       }
+      break;
+    case 'direct_audio':
+      directAvailable = !!msg.available;
+      dlog('direct_audio available=' + directAvailable);
       break;
     case 'error':
       alert(msg.message || 'حصل خطأ في الأندرويد');

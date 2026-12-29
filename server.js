@@ -164,7 +164,12 @@ wss.on('connection', (ws, req) => {
   // drop mid-call doesn't leave it stuck on "dialing" forever.
   if (role === 'web' && r.lastCall) ws.send(JSON.stringify(r.lastCall));
 
-  ws.on('message', (raw) => {
+  ws.on('message', (raw, isBinary) => {
+    if (isBinary) { // direct-audio PCM frames: relay untouched
+      const other = role === 'android' ? 'web' : 'android';
+      for (const peer of r[other]) if (peer.readyState === peer.OPEN) peer.send(raw);
+      return;
+    }
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch (_) { return; }
     if (msg.type === 'ping') { // app-level heartbeat, reply to sender only
