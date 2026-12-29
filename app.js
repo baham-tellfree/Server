@@ -50,11 +50,11 @@ function connect() {
   room = $('room').value.trim();
   if (room.length < 6) { alert('كود الربط لازم يكون 6 حروف على الأقل — اختار كود طويل وصعب التخمين'); return; }
   localStorage.setItem('btf-room', room);
-  if (ws) ws.close();
+  if (ws) { ws.onclose = null; ws.close(); }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   ws = new WebSocket(`${proto}//${location.host}/ws?role=web&room=${encodeURIComponent(room)}`);
   ws.onopen = () => setStatus('متصل بالسيرفر…', true);
-  ws.onclose = () => { setStatus('غير متصل — إعادة محاولة', false); setTimeout(() => { if (room) connect(); }, 4000); };
+  ws.onclose = () => { if (document.hidden) return; setStatus('غير متصل — إعادة محاولة', false); setTimeout(() => { if (room && !document.hidden) connect(); }, 4000); };
   ws.onmessage = (ev) => { try { handle(JSON.parse(ev.data)); } catch (_) {} };
 }
 
@@ -208,3 +208,6 @@ if (room) connect();
 const pendingAction = params.get('action');
 if (pendingAction === 'answer') setTimeout(() => send({ type: 'answer' }), 1200);
 if (pendingAction === 'reject') setTimeout(() => send({ type: 'reject' }), 1200);
+
+document.addEventListener('visibilitychange', () => { if (!document.hidden && room && (!ws || ws.readyState !== WebSocket.OPEN)) connect(); });
+window.addEventListener('pageshow', () => { if (room && (!ws || ws.readyState !== WebSocket.OPEN)) connect(); });
