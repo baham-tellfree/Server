@@ -27,7 +27,7 @@ const { WebSocketServer } = require('ws');
 const webpush = require('web-push');
 
 const PORT = process.env.PORT || 8080;
-const fs=require('fs'); const PUBLIC_DIR = fs.existsSync(path.join(__dirname,'public')) ? path.join(__dirname,'public') : __dirname;
+const PUBLIC_DIR = fs.existsSync(path.join(__dirname,'public')) ? path.join(__dirname,'public') : __dirname;
 const SUBS_FILE = process.env.SUBS_FILE || path.join(__dirname, 'subs.json');
 
 // ---------- VAPID ----------
